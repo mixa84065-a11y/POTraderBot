@@ -23,8 +23,10 @@ type Position = {
 type Ticker = { symbol:string; lastPrice?:string; bid1Price?:string; ask1Price?:string; turnover24h?:string;
  markPrice?:string; delta?:string; gamma?:string; vega?:string; theta?:string; markIv?:string; }
 type Candidate = { category:string; symbol:string; price:number; bid:number; ask:number; turnover:number; score:number;
- side:"LONG"|"SHORT"|"CALL"|"PUT"; reason:string; expiry?:number; stopPct?:number; targetPct?:number; structureStatus?:string; };
+ side:"LONG"|"SHORT"|"CALL"|"PUT"; reason:string; expiry?:number; stopPct?:number; targetPct?:number; structureStatus?:string; regime?:string; reversal?:string; qualityScore?:number; };
 
+function profile(category:string){switch(category){case "stock":case "ETF":return {minRR:1.8,maxSpreadBps:5};case "forex":return {minRR:1.7,maxSpreadBps:5};case "linear":case "commodity":return {minRR:1.8,maxSpreadBps:8};default:return {minRR:1.7,maxSpreadBps:8};}}
+function gate(side:string,structure:string|undefined,regime:string|undefined,reversal:string|undefined){if(structure==="OBSTACLE_BEFORE_TARGET")return "STRUCTURE_BLOCK";if(regime==="FLAT")return "FLAT_REGIME";if(side==="LONG"&&(regime==="TREND_DOWN"||regime==="BREAKOUT_DOWN"||reversal==="BEARISH_ENGULFING"))return "ADVERSE_REGIME";if(side==="SHORT"&&(regime==="TREND_UP"||regime==="BREAKOUT_UP"||reversal==="BULLISH_ENGULFING"))return "ADVERSE_REGIME";return null;}
 function response(data:unknown,status=200){return new Response(JSON.stringify(data),{status,headers:{"content-type":"application/json","cache-control":"no-store"}});}
 async function rpc<T>(name:string,args:Record<string,unknown>={}):Promise<T>{
  const r=await fetch(`${SUPABASE_URL}/rest/v1/rpc/${name}`,{method:"POST",headers:{apikey:SERVICE_ROLE_KEY,authorization:`Bearer ${SERVICE_ROLE_KEY}`,"content-type":"application/json"},body:JSON.stringify(args),signal:AbortSignal.timeout(12000)});
@@ -184,7 +186,7 @@ async function candidates(run:Run,diagnostics:ScanDiagnostics):Promise<Candidate
     if(category==="spot"&&s.direction!=="UP"){diagnostics.add(category,"SPOT_NO_SHORT");continue;}
     diagnostics.add(category,"SIGNAL");if(s.shadowQuality)diagnostics.add(category,"SHADOW_QUALITY_"+(Math.floor(s.shadowQuality.score/10)*10));
     if(s.structure)diagnostics.add(category,"SHADOW_STRUCTURE_"+s.structure.status);
-    out.push({category,symbol:t.symbol,price:s.direction==="UP"?s.ask:s.bid,bid:s.bid,ask:s.ask,turnover:num(t.turnover24h),score:s.score,side:s.direction==="UP"?"LONG":"SHORT",reason:s.reason,stopPct:s.stopPct,targetPct:s.targetPct,structureStatus:s.structure?.status});
+    out.push({category,symbol:t.symbol,price:s.direction==="UP"?s.ask:s.bid,bid:s.bid,ask:s.ask,turnover:num(t.turnover24h),score:s.score,side:s.direction==="UP"?"LONG":"SHORT",reason:s.reason,stopPct:s.stopPct,targetPct:s.targetPct,structureStatus:s.structure?.status,regime:s.regime.regime,reversal:s.regime.reversal,qualityScore:s.shadowQuality?.score});
    }catch(e){diagnostics.add(category,rejectionKind(e));}}
   }catch(_){diagnostics.add(category,"CATEGORY_DATA_ERROR");}
  }
@@ -200,13 +202,13 @@ async function candidates(run:Run,diagnostics:ScanDiagnostics):Promise<Candidate
    for(const t of top){try{const s=await signal("linear",t.symbol);diagnostics.add(type,"SHADOW_REGIME_"+s.regime.regime);diagnostics.add(type,"SHADOW_REVERSAL_"+s.regime.reversal);if(s.direction==="NEUTRAL"){diagnostics.add(type,"NEUTRAL");for(const reason of s.signalFailures)diagnostics.add(type,"CHECK_"+reason);continue;}
     diagnostics.add(type,"SIGNAL");if(s.shadowQuality)diagnostics.add(type,"SHADOW_QUALITY_"+(Math.floor(s.shadowQuality.score/10)*10));
     if(s.structure)diagnostics.add(type,"SHADOW_STRUCTURE_"+s.structure.status);
-    out.push({category:type,symbol:t.symbol,price:s.direction==="UP"?s.ask:s.bid,bid:s.bid,ask:s.ask,turnover:num(t.turnover24h),score:s.score,side:s.direction==="UP"?"LONG":"SHORT",reason:`TradFi ${type}: ${s.reason}`,stopPct:s.stopPct,targetPct:s.targetPct,structureStatus:s.structure?.status});
+    out.push({category:type,symbol:t.symbol,price:s.direction==="UP"?s.ask:s.bid,bid:s.bid,ask:s.ask,turnover:num(t.turnover24h),score:s.score,side:s.direction==="UP"?"LONG":"SHORT",reason:`TradFi ${type}: ${s.reason}`,stopPct:s.stopPct,targetPct:s.targetPct,structureStatus:s.structure?.status,regime:s.regime.regime,reversal:s.regime.reversal,qualityScore:s.shadowQuality?.score});
    }catch(e){diagnostics.add(type,rejectionKind(e));}}
   }catch(_){diagnostics.add(type,"CATEGORY_DATA_ERROR");}
  }
  // Options remain catalogued for manual analysis only: auto-paper is disabled until expiry settlement and Greeks-based exits are implemented.
  if(cats.includes("option"))diagnostics.add("option","MANUAL_ONLY");
- return rankQuality(out);
+ return rankQuality(out.filter(c=>{const rejection=gate(c.side,c.structureStatus,c.regime,c.reversal);if(rejection){diagnostics.add(c.category,rejection);return false;}return true;}));
 }
 function testExpired(run:Run){
  return expiredRun(run.started_at,run.duration_minutes,Date.now());
@@ -281,14 +283,15 @@ async function processRun(run:Run){
     if(opened>=Math.min(room,1)||testExpired(current))break;
     if(blockedAssets.has(assetKey(c.symbol))){diagnostics.add(c.category,"ASSET_BLOCKED");continue;}
     if(cryptoCategories.has(c.category)&&cryptoExposureOpen){diagnostics.add(c.category,"CRYPTO_EXPOSURE");continue;}
-    const spread=(c.ask-c.bid)/c.price*100;if(!Number.isFinite(spread)||spread>0.08){diagnostics.add(c.category,"SPREAD");continue;}
+    const marketProfile=profile(c.category);
+    const spread=(c.ask-c.bid)/c.price*10000;if(!Number.isFinite(spread)||spread>marketProfile.maxSpreadBps){diagnostics.add(c.category,"SPREAD");continue;}
     const price=c.price;const stopPct=c.stopPct??0.008;const targetPct=c.targetPct??(stopPct*2.2);
     const stop=c.side==="SHORT"?price*(1+stopPct):price*(1-stopPct);
     const target=c.side==="SHORT"?price*(1-targetPct):price*(1+targetPct);
     if(c.side!=="LONG"&&c.side!=="SHORT"){diagnostics.add(c.category,"UNSUPPORTED_SIDE");continue;}
     // Experimental thresholds fixed before evaluation; no claim of calibrated expected return.
     const quality=assessEntry({side:c.side,entry:price,bid:c.bid,ask:c.ask,stop,target,
-      feeRate:0.0006,exitSlippageBps:2,minNetRewardRisk:1.5});
+      feeRate:0.0006,exitSlippageBps:2,minNetRewardRisk:marketProfile.minRR});
     if(!quality.ok){diagnostics.add(c.category,quality.reason);continue;}
     const notional=paperPositionSize({equity,startingBalance:num(current.starting_balance_usdt),cash:num(current.cash_usdt)});
     if(notional<=0){diagnostics.add(c.category,"MIN_POSITION_UNAVAILABLE");continue;}
@@ -297,16 +300,16 @@ async function processRun(run:Run){
     const entryFee=qty*price*0.0006;
     try{
      if(testExpired(current))break;
-     await rpc("paper_worker_open_position",{p_run_id:run.id,p_symbol:c.symbol,p_market_category:c.category,p_side:c.side,p_qty:qty,p_price:price,p_stop:stop,p_target:target,p_score:c.score,p_reason:c.reason,p_fee:entryFee});
+     await rpc("paper_worker_open_position",{p_run_id:run.id,p_symbol:c.symbol,p_market_category:c.category,p_side:c.side,p_qty:qty,p_price:price,p_stop:stop,p_target:target,p_score:c.score,p_reason:`V22; ${c.reason}; структура ${c.structureStatus??"UNAVAILABLE"}; режим ${c.regime??"UNAVAILABLE"}; качество ${c.qualityScore??"N/A"}; net RR ${quality.netRewardRisk?.toFixed(2)}`,p_fee:entryFee});
      opened++;blockedAssets.add(assetKey(c.symbol));diagnostics.add(c.category,"OPENED");
      await log(run,"INFO","PAPER_POSITION_OPENED",`Открыта виртуальная ${c.side} позиция ${c.symbol}.`,{category:c.category,price,qty,score:c.score,stop,target,notional_usdt:qty*price,notional_pct_equity:100*notional/equity});
     }catch(e){diagnostics.add(c.category,"ORDER_RPC_REJECTED");await log(run,"WARN","PAPER_ENTRY_SKIPPED",String(e),{category:c.category,symbol:c.symbol,score:c.score});}
    }
    await log(run,"INFO","PAPER_SCAN_DIAGNOSTICS","Причины отбора и отказа от виртуальных входов.",{
      categories:diagnostics.counts,global_cooldown:false,asset_cooldown_minutes:45,recent_stop_assets:recentStops.length,entry_limit_per_cycle:Math.min(room,1),opened,
-     note:"CHECK_* counters overlap; each neutral symbol may fail multiple predicates. Structure influences candidate ordering only, not eligibility.",
+     note:"CHECK_* counters overlap; each neutral symbol may fail multiple predicates. V22: confirmed obstacles, flat regime and adverse trend/reversal block entries; unavailable structure is logged, not treated as clear.",
      watchlist:{spot_pool_max:15,other_pool_max:12,rotation_minutes:5,spot_budget:3,other_budget:2},
-     cost_model:{fee_per_side:0.0006,exit_slippage_bps:2,min_net_reward_risk:1.5},
+     cost_model:{fee_per_side:0.0006,exit_slippage_bps:2,min_net_reward_risk:1.7,market_specific:true},
      sizing:{min_notional_pct:PAPER_MIN_NOTIONAL_PCT,max_notional_pct:PAPER_MAX_NOTIONAL_PCT,default_notional_pct:PAPER_DEFAULT_NOTIONAL_PCT}
    });
   }
